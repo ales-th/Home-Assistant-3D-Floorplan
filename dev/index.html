@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>3D Floorplan — dev preview</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --primary-color: #03a9f4;
+        --primary-text-color: #e5e7eb;
+        --secondary-text-color: #9ca3af;
+        --text-primary-color: #ffffff;
+        --card-background-color: #1c1c1e;
+        --secondary-background-color: #111827;
+        --divider-color: rgba(255, 255, 255, 0.16);
+        --ha-card-border-radius: 0px;
+        --ha-card-border-width: 0px;
+        --ha-card-box-shadow: none;
+        --header-height: 0px;
+        --error-color: #ef5350;
+      }
+
+      html,
+      body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #0b1120;
+        color: var(--primary-text-color);
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      }
+
+      #preview {
+        width: 100vw;
+        height: 100dvh;
+      }
+
+      home-assistant-3d-floorplan {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+
+      ha-card {
+        display: block;
+        background: var(--card-background-color);
+        color: var(--primary-text-color);
+        border-radius: var(--ha-card-border-radius, 0);
+        box-shadow: none;
+        overflow: hidden;
+      }
+
+      ha-icon {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 1em;
+        height: 1em;
+        line-height: 1;
+      }
+
+      ha-icon-picker {
+        display: block;
+      }
+
+      #dev-panel {
+        position: fixed;
+        left: 14px;
+        bottom: 14px;
+        z-index: 10000;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        max-width: calc(100vw - 28px);
+        padding: 7px 9px;
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        border-radius: 10px;
+        background: rgba(15, 23, 42, 0.88);
+        color: #e5e7eb;
+        font-size: 11px;
+        backdrop-filter: blur(8px);
+      }
+
+      #dev-panel strong {
+        font-size: 11px;
+        letter-spacing: 0.02em;
+        color: #93c5fd;
+      }
+
+      #dev-panel button {
+        border: 1px solid rgba(255, 255, 255, 0.25);
+        border-radius: 6px;
+        background: rgba(255, 255, 255, 0.08);
+        color: inherit;
+        cursor: pointer;
+        font: inherit;
+        padding: 4px 8px;
+      }
+
+      #dev-panel button:hover {
+        background: rgba(3, 169, 244, 0.35);
+      }
+
+      #dev-status {
+        color: #9ca3af;
+        opacity: 0.9;
+      }
+
+      #dev-error {
+        position: fixed;
+        inset: 0;
+        z-index: 10001;
+        display: none;
+        place-items: center;
+        padding: 32px;
+        background: #0b1120;
+        color: #fca5a5;
+        font-size: 15px;
+        line-height: 1.5;
+        text-align: center;
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="preview">
+      <home-assistant-3d-floorplan id="card"></home-assistant-3d-floorplan>
+    </div>
+    <div id="dev-panel">
+      <strong>DEV</strong>
+      <button type="button" id="dev-toggle-lights">Toggle lights</button>
+      <button type="button" id="dev-toggle-covers">Open/Close doors</button>
+      <button type="button" id="dev-reload">Reload</button>
+      <span id="dev-status">loading…</span>
+    </div>
+    <div id="dev-error"></div>
+    <script type="module" src="/dev/demo.js"></script>
+  </body>
+</html>

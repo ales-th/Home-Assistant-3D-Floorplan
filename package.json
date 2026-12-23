@@ -5,7 +5,8 @@
   "main": "dist/Home-Assistant-3D-Floorplan.js",
   "scripts": {
     "build": "node build.js",
-    "build:watch": "node --watch build.js"
+    "build:watch": "node --watch build.js",
+    "dev": "node dev/server.mjs"
   },
   "repository": {
     "type": "git",
