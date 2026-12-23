@@ -6,6 +6,50 @@ A Lovelace custom card for placing Home Assistant entities on a 3D model and ren
 
 The card element is `custom:home-assistant-3d-floorplan`.
 
+## Fork notes (`ales-th/Home-Assistant-3D-Floorplan`)
+
+This is a local fork of `Hollako/Home-Assistant-3D-Floorplan` v2.12.4, tracked as a git submodule
+in `home-dt` at `cards/home-assistant-3d-floorplan`. GitHub Actions workflows were removed; run
+`node --test` locally. Edit `src/Home-Assistant-3D-Floorplan.js` and keep
+`dist/Home-Assistant-3D-Floorplan.js` identical (checked by `test/package-layout.test.mjs`).
+
+Local changes relative to upstream:
+
+- **Auto-detected model metadata** from the GLB `HA_Meta` node (`extras.ha`): rooms + predefined
+  controls (`light`, `cover`, `device`, `sensor`). The default Edit Mode tab is **Areas** (formerly
+  called Bindings in an earlier revision); the manual editor is under **Markers**.
+- Binding/area UI, derived markers/covers/interactive objects, compact `bindings` + `room_areas`
+  YAML export, plus `auto_controls` / `rooms_enabled` switches (see next section).
+- Areas tab overlays room labels and control pins; clicking them or a room in the 3D view scrolls
+  the sidebar to that section.
+- User mode: room hover highlights the floor polygon; clicking a room flies to its camera view and
+  orbit target. The top-right compass sits below the toolbar; fullscreen user-mode CSS fills the
+  viewport below the HA header.
+- Old Brightness Areas / Add Area UI was removed (zones are YAML/config-only).
+- Markers Add/Remove updates immediately (no page refresh needed); removing an auto marker clears
+  its model binding.
+- Cover pose animation (hinge + sliding door), door state from `cover` state/`current_position`,
+  `binary_sensor` or `switch`.
+- New tests in `test/ha-bindings.test.mjs`.
+
+Deployment bundle (card JS + both GLBs) is copied to repo-root `dist/` in `home-dt`; see the
+top-level `home-dt/README.md` for the full rebuild/deploy workflow.
+
+### Local dev preview (no Home Assistant needed)
+
+```powershell
+cd cards\home-assistant-3d-floorplan
+npm run dev
+# open http://localhost:8090/
+```
+
+Uses the zero-dependency `dev/server.mjs`: serves `src/Home-Assistant-3D-Floorplan.js` live (refresh
+to pick up edits), `dist/three.bundle.min.js`, and `home.glb` / `home_full.glb` from
+`home-dt/models/ha` (override with `--models <dir>` or `HOME_DT_HA_DIR`). `dev/demo.js` mocks the HA
+API and builds demo lights/covers/devices from the model's `HA_Meta` metadata. Add `?model=home` to
+preview the cutaway model; use the bottom-left DEV panel to toggle lights/covers. Options:
+`npm run dev -- --port 8091`, `--host 0.0.0.0`.
+
 ## Install
 
 Add this JavaScript resource in Home Assistant:
@@ -31,6 +75,36 @@ model: /local/floorplans/home.glb
 view_mode: "3d"
 markers: []
 ```
+
+## Auto-detected model metadata (rooms + controls)
+
+Models exported with an `HA_Meta` glTF node (`extras.ha`) are detected automatically. Their rooms and
+predefined lights, covers, devices and sensors appear in the card's **Areas** sidebar tab (the manual
+placement editor remains available under **Markers**).
+
+- Map each model room to an existing Home Assistant area; suggestions are sorted with entities already in that
+  area first.
+- Pick an entity for each role: `light` becomes a marker/glow, `cover` drives hinge/slide pose from the entity
+  state (including `cover` `current_position`), `device` makes the target object interactive, `sensor` becomes a
+  value/icon marker.
+- While the **Areas** tab is active in Edit Mode, room names and pins for every predefined light/cover/device are
+  overlaid on the 3D model; clicking one scrolls the sidebar to its row.
+- Hovering a room in User Mode highlights its floor polygon; clicking inside it flies to the room's predefined
+  camera view and moves the orbit target to the room (compass **Home** returns to the saved startup view).
+- Areas/brightness zones are no longer created in the card editor; they come from model metadata / YAML.
+- Entity bindings and room mapping persist in `localStorage` while editing and export as compact YAML:
+
+```yaml
+bindings:
+  living_east: light.obyvaci_pokoj
+  door_f60: cover.dvere_loznice_1
+room_areas:
+  obyvaci_pokoj: obyvaci_pokoj
+```
+
+Unbound items stay unbound and stale saved ids are kept harmless and can be removed from the panel. Set
+`auto_controls: false` to disable metadata-derived lights/covers/interactivity, or `rooms_enabled: false` to
+disable room click focusing (manual `markers`, `animations`, `interactive_objects` still work as before).
 
 ## Coordinate System
 
@@ -118,11 +192,16 @@ In Edit Mode, select a numeric sensor marker and use **Color thresholds** in the
 
 ## Edit Mode
 
-Switch to Edit Mode to place and configure markers.
+The sidebar has two tabs:
 
-**Sidebar** - lists all HA entities. Placed markers show a **Remove** button. Unplaced markers show **Add**; clicking it then clicking the 3D model places the marker at that surface point.
+- **Areas** (default) — metadata-driven room↔HA-area mapping and entity bindings; see
+  [Auto-detected model metadata](#auto-detected-model-metadata-rooms--controls). While this tab is
+  active, room labels and pins for every predefined control are overlaid on the 3D model; clicking
+  a label/pin or a room floor scrolls the sidebar to that section without moving the camera.
+- **Markers** — manual entity placement for devices not predefined in Blender metadata. Click
+  **Add** then click the 3D model; **Remove** takes effect immediately.
 
-**Floating panel** - selecting a placed marker opens a panel on the right with:
+Selecting a placed marker opens a panel on the right with:
 - Icon picker
 - Marker display setting
 - Tap / Hold actions
@@ -134,7 +213,12 @@ Switch to Edit Mode to place and configure markers.
 
 **Axes gizmo** - a small XYZ orientation indicator appears in the top-left corner in Edit Mode, showing how the model axes relate to the camera.
 
-**Export YAML** - the sidebar exports the full card YAML with current marker positions, zone definitions, and presets. Press **Copy YAML** to copy it to the clipboard.
+**Export YAML** - the sidebar exports the full card YAML with current marker positions, compact
+bindings/room areas, zone definitions, and presets. Press **Copy YAML** to copy it to the clipboard.
+
+In User Mode, hovering a room highlights its floor polygon; clicking a room flies to its predefined
+camera view and moves the orbit target to that room. The compass **Home** returns to the saved
+startup view.
 
 ## Camera Views
 
@@ -154,11 +238,12 @@ default_view:
 
 ## Brightness Areas (Lighting Zones)
 
-Edit Mode can define room polygons that drive the 3D lighting render. Press **Add Area**, then **Draw**, and click the floor to trace the room boundary.
+Brightness zones are no longer created or edited in the card UI; define them in the model/YAML configuration
+(`brightness_zones`). Existing zones continue to drive the 3D lighting render (area or positional glow).
 
 ### Lighting Modes
 
-Each zone has two modes, selectable in the zone settings:
+Each zone has two modes, configured via `lighting_mode` in YAML:
 
 **Area (zone-wide glow)** - a single flat ambient fill covers the whole floor polygon. Suitable for zones with diffuse overhead lighting or when no individual light positions are needed.
 

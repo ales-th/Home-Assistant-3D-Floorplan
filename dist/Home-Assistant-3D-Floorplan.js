@@ -48,8 +48,14 @@ class HomeAssistant3DFloorplan extends HTMLElement {
     this._mode = "user";
     this._placementMode = "auto";
     this._sidebarCollapsed = false;
-    this._sidebarTab = "markers";
+    this._sidebarTab = "bindings";
     this._filtersCollapsed = true;
+    this._modelMeta = null;
+    this._modelMetaLoaded = false;
+    this._bindings = {};
+    this._roomAreas = {};
+    this._autoMarkerKeys = new Set();
+    this._activeRoomId = "";
     this._zoom = 1;
     this._exportOpen = false;
     this._display = {
@@ -111,6 +117,10 @@ class HomeAssistant3DFloorplan extends HTMLElement {
       brightness_zones: [],
       animations: [],
       interactive_objects: [],
+      bindings: {},
+      room_areas: {},
+      auto_controls: true,
+      rooms_enabled: true,
       view_mode: "3d",
       default_view: null,
       model: "",
@@ -172,6 +182,8 @@ class HomeAssistant3DFloorplan extends HTMLElement {
     this._markers = this._floorMarkers[this._activeFloorId] || {};
     this._floorZones = this._mergedFloorZones(this._configFloorZones(), this._loadZones());
     this._zones = this._floorZones[this._activeFloorId] || {};
+    this._bindings = { ...(this._config.bindings && typeof this._config.bindings === "object" ? this._config.bindings : {}), ...this._loadBindings() };
+    this._roomAreas = { ...(this._config.room_areas && typeof this._config.room_areas === "object" ? this._config.room_areas : {}), ...this._loadRoomAreas() };
     // Merge saved presets (localStorage) on top of config presets (YAML) so user presets survive JS updates
     this._config.light_presets = { ...(this._config.light_presets || {}), ...this._loadPresets() };
     this._render();
@@ -349,6 +361,7 @@ class HomeAssistant3DFloorplan extends HTMLElement {
       this._entities = entities || [];
       this._devices = devices || [];
       this._areas = areas || [];
+      this._refreshBindingsPanel();
       if (this._shouldPreserveModelViewer()) {
         this._refresh3DMarkerOverlay();
         this._refreshOfflineAlert();
@@ -780,6 +793,66 @@ class HomeAssistant3DFloorplan extends HTMLElement {
     return `home-assistant-3d-floorplan:light-presets:${path}:${cardKey}`;
   }
 
+  _bindingsStorageKey() {
+    const path = window.location?.pathname || "dashboard";
+    const cardKey = this._config.storage_key || this._config.title || "home-assistant-3d-floorplan";
+    return `home-assistant-3d-floorplan:bindings:${path}:${cardKey}`;
+  }
+
+  _roomAreasStorageKey() {
+    const path = window.location?.pathname || "dashboard";
+    const cardKey = this._config.storage_key || this._config.title || "home-assistant-3d-floorplan";
+    return `home-assistant-3d-floorplan:room-areas:${path}:${cardKey}`;
+  }
+
+  _loadBindings() {
+    if (this._config.persist_layout === false) return {};
+    try {
+      const value = localStorage.getItem(this._bindingsStorageKey());
+      const parsed = value ? JSON.parse(value) : {};
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch (error) {
+      console.warn("home-assistant-3d-floorplan: saved bindings could not be loaded", error);
+      return {};
+    }
+  }
+
+  _saveBindings() {
+    if (this._config.persist_layout !== false) {
+      try {
+        const clean = Object.fromEntries(Object.entries(this._bindings || {}).filter(([, entityId]) => String(entityId || "").trim()));
+        localStorage.setItem(this._bindingsStorageKey(), JSON.stringify(clean));
+      } catch (error) {
+        console.warn("home-assistant-3d-floorplan: bindings could not be saved", error);
+      }
+    }
+    this._refreshYamlExport();
+  }
+
+  _loadRoomAreas() {
+    if (this._config.persist_layout === false) return {};
+    try {
+      const value = localStorage.getItem(this._roomAreasStorageKey());
+      const parsed = value ? JSON.parse(value) : {};
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch (error) {
+      console.warn("home-assistant-3d-floorplan: saved room areas could not be loaded", error);
+      return {};
+    }
+  }
+
+  _saveRoomAreas() {
+    if (this._config.persist_layout !== false) {
+      try {
+        const clean = Object.fromEntries(Object.entries(this._roomAreas || {}).filter(([, areaId]) => String(areaId || "").trim()));
+        localStorage.setItem(this._roomAreasStorageKey(), JSON.stringify(clean));
+      } catch (error) {
+        console.warn("home-assistant-3d-floorplan: room areas could not be saved", error);
+      }
+    }
+    this._refreshYamlExport();
+  }
+
   _coordinateStorageSuffix() {
     const map = this._coordinateMap();
     const vertical = this._verticalAxis();
@@ -881,8 +954,12 @@ class HomeAssistant3DFloorplan extends HTMLElement {
   _saveMarkers() {
     if (this._config.persist_layout !== false) {
       try {
-        this._floorMarkers[this._activeFloorId] = this._markers;
-        localStorage.setItem(this._storageKey(), JSON.stringify(this._hasMultipleFloors() ? this._floorMarkers : this._markers));
+        const manual = this._manualMarkersOnly(this._markers);
+        this._floorMarkers[this._activeFloorId] = manual;
+        const saved = this._hasMultipleFloors()
+          ? Object.fromEntries(Object.entries(this._floorMarkers).map(([floorId, markers]) => [floorId, this._manualMarkersOnly(markers)]))
+          : manual;
+        localStorage.setItem(this._storageKey(), JSON.stringify(saved));
       } catch (error) {
         console.warn("home-assistant-3d-floorplan: marker layout could not be saved", error);
       }
@@ -966,7 +1043,8 @@ class HomeAssistant3DFloorplan extends HTMLElement {
     if (!previousMarkers) return;
 
     this._markers = this._normalizedMarkers(previousMarkers);
-    this._floorMarkers[floorId] = this._markers;
+    this._syncAutoMarkers();
+    this._floorMarkers[floorId] = this._manualMarkersOnly(this._markers);
     this._selectedMarkers.clear();
     this._selectionBox = null;
     this._saveMarkers();
@@ -1330,22 +1408,16 @@ class HomeAssistant3DFloorplan extends HTMLElement {
             isEditing && !this._sidebarCollapsed
               ? `
           <aside>
-            <div class="sidebar-status">${this._escape(modeLabel)} - ${placedRows.length} placed / ${offlineCount} offline</div>
+            <div class="sidebar-status" data-sidebar-status>${this._sidebarTab === "bindings" ? `Areas - ${this._modelControlList().filter((control) => this._bindings?.[control.id]).length}/${this._modelControlList().length} controls / ${this._modelRoomList().filter((room) => this._roomAreas?.[room.id]).length}/${this._modelRoomList().length} rooms` : `${this._escape(modeLabel)} - ${placedRows.length} placed / ${offlineCount} offline`}</div>
             <div class="sidebar-tabs" role="tablist" aria-label="Edit tools">
+              <button type="button" data-sidebar-tab="bindings" class="${this._sidebarTab === "bindings" ? "active" : ""}">Areas</button>
               <button type="button" data-sidebar-tab="markers" class="${this._sidebarTab === "markers" ? "active" : ""}">Markers</button>
-              <button type="button" data-sidebar-tab="areas" class="${this._sidebarTab === "areas" ? "active" : ""}">Areas</button>
             </div>
             ${
-              this._sidebarTab === "areas"
+              this._sidebarTab === "bindings"
                 ? `
-            <div class="sidebar-tab-panel areas-panel">
-              <section class="zone-tools">
-                <div class="zone-tools-title">
-                  <strong>Brightness Areas</strong>
-                  <button type="button" data-zone-add>Add Area</button>
-                </div>
-                ${this._zoneToolsTemplate()}
-              </section>
+            <div class="sidebar-tab-panel bindings-panel" data-bindings-panel>
+              ${this._bindingsPanelInner()}
             </div>
             `
                 : `
@@ -1476,6 +1548,8 @@ class HomeAssistant3DFloorplan extends HTMLElement {
                 ? `
             <div class="model-viewer ${isEditing ? "editable" : ""}" data-model-viewer data-model-url="${this._escape(activeModel)}">
               <div class="model-marker-layer" data-model-marker-layer></div>
+              <div class="room-overlay-layer ${isEditing && !this._sidebarCollapsed && this._sidebarTab === "bindings" ? "visible" : ""}" data-room-overlay-layer></div>
+              <div class="control-overlay-layer ${isEditing && !this._sidebarCollapsed && this._sidebarTab === "bindings" ? "visible" : ""}" data-control-overlay-layer></div>
               <div class="model-zone-label-layer" data-zone-label-layer></div>
               <div class="model-zone-point-layer" data-zone-point-layer></div>
               ${this._modelCompassTemplate()}
@@ -1564,13 +1638,19 @@ class HomeAssistant3DFloorplan extends HTMLElement {
 
     this.shadowRoot.querySelectorAll("[data-sidebar-tab]").forEach((element) => {
       element.addEventListener("click", (event) => {
-        const tab = event.currentTarget.dataset.sidebarTab === "areas" ? "areas" : "markers";
+        const rawTab = event.currentTarget.dataset.sidebarTab;
+        const tab = ["bindings", "markers"].includes(rawTab) ? rawTab : "bindings";
         if (this._sidebarTab === tab) return;
         this._sidebarTab = tab;
-        if (tab !== "areas") this._setZoneDrawing("", false);
+        this._setZoneDrawing("", false);
+        this._pendingDeviceKey = null;
+        this._pendingSubSpot = null;
+        this._pendingLightPath = null;
         this._render();
       });
     });
+
+    this._bindBindingsPanel();
 
     this._bindOfflineAlertControls();
 
@@ -1684,18 +1764,7 @@ class HomeAssistant3DFloorplan extends HTMLElement {
       element.addEventListener("click", (event) => {
         if (!isEditing) return;
         if (this._isInteractiveControl(event.target)) return;
-        this._pendingDeviceKey = event.currentTarget.dataset.device;
-        const status = this.shadowRoot.querySelector("[data-model-status]");
-        if (status) {
-          const row = this._deviceRows().find((item) => item.key === this._pendingDeviceKey);
-          status.hidden = false;
-          status.textContent = row ? `Click the 3D model to place ${row.name}.` : "Click the 3D model to place the selected entity.";
-        }
-        this.shadowRoot.querySelectorAll("[data-device]").forEach((row) => {
-          row.classList.toggle("is-pending", row.dataset.device === this._pendingDeviceKey);
-          const badge = row.querySelector(".select-marker");
-          if (badge && !row.classList.contains("is-placed")) badge.textContent = row.dataset.device === this._pendingDeviceKey ? "Click model…" : "Add";
-        });
+        this._beginMarkerPlacement(event.currentTarget.dataset.device);
       });
       element.addEventListener("dragstart", (event) => {
         if (element.classList.contains("is-placed") || this._isInteractiveControl(event.target)) {
@@ -1708,21 +1777,18 @@ class HomeAssistant3DFloorplan extends HTMLElement {
       });
     });
 
+    this.shadowRoot.querySelectorAll("[data-pending-device]").forEach((element) => {
+      element.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        this._beginMarkerPlacement(event.currentTarget.dataset.pendingDevice);
+      });
+    });
+
     this.shadowRoot.querySelectorAll("[data-remove]").forEach((element) => {
       element.addEventListener("click", (event) => {
         event.stopPropagation();
-        const key = event.currentTarget.dataset.remove;
-        this._pushMarkerHistory();
-        delete this._markers[key];
-        this._selectedMarkers.delete(key);
-        if (this._pendingDeviceKey === key) this._pendingDeviceKey = null;
-        if (this._pendingSubSpot?.key === key) this._pendingSubSpot = null;
-        if (this._pendingLightPath?.key === key) this._pendingLightPath = null;
-        this._saveMarkers();
-        this._refresh3DMarkerOverlay();
-        this._refresh3DZoneOverlay();
-        this._refreshSelectedMarkerPanel();
-        event.currentTarget.closest("[data-device]")?.classList.remove("is-placed", "is-pending");
+        this._removeMarkerByKey(event.currentTarget.dataset.remove);
       });
     });
 
@@ -4092,6 +4158,46 @@ class HomeAssistant3DFloorplan extends HTMLElement {
     `;
   }
 
+  _beginMarkerPlacement(key) {
+    if (!key) return;
+    this._pendingDeviceKey = key;
+    this._pendingSubSpot = null;
+    this._pendingLightPath = null;
+    const status = this.shadowRoot?.querySelector("[data-model-status]");
+    if (status) {
+      const row = this._deviceRows().find((item) => item.key === key);
+      status.hidden = false;
+      status.textContent = row ? `Click the 3D model to place ${row.name}.` : "Click the 3D model to place the selected entity.";
+    }
+    this.shadowRoot?.querySelectorAll("[data-device]").forEach((row) => {
+      row.classList.toggle("is-pending", row.dataset.device === this._pendingDeviceKey);
+      const badge = row.querySelector(".select-marker");
+      if (badge && !row.classList.contains("is-placed")) badge.textContent = row.dataset.device === this._pendingDeviceKey ? "Click model." : "Add";
+    });
+  }
+
+  _removeMarkerByKey(key) {
+    if (!key) return;
+    const marker = this._markers[key];
+    this._pushMarkerHistory();
+    if (marker?._autoHaId) {
+      delete this._bindings[marker._autoHaId];
+      this._saveBindings();
+    }
+    delete this._markers[key];
+    this._selectedMarkers.delete(key);
+    if (this._pendingDeviceKey === key) this._pendingDeviceKey = null;
+    if (this._pendingSubSpot?.key === key) this._pendingSubSpot = null;
+    if (this._pendingLightPath?.key === key) this._pendingLightPath = null;
+    this._saveMarkers();
+    this._syncAutoMarkers();
+    this._refresh3DMarkerOverlay();
+    this._refresh3DZoneOverlay();
+    this._refreshSelectedMarkerPanel();
+    this._refreshBindingsPanel();
+    if (this._mode === "edit") this._refreshDeviceRow(key);
+  }
+
   _refreshDeviceRow(key) {
     const rowData = this._deviceRows().find((item) => item.key === key);
     const rowElement = this.shadowRoot?.querySelector(`[data-device="${this._cssEscape(key)}"]`);
@@ -4188,19 +4294,18 @@ class HomeAssistant3DFloorplan extends HTMLElement {
   }
 
   _bindDeviceRowControls(rowElement) {
+    rowElement.querySelectorAll("[data-pending-device]").forEach((element) => {
+      element.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        this._beginMarkerPlacement(event.currentTarget.dataset.pendingDevice);
+      });
+    });
+
     rowElement.querySelectorAll("[data-remove]").forEach((element) => {
       element.addEventListener("click", (event) => {
         event.stopPropagation();
-        const key = event.currentTarget.dataset.remove;
-        this._pushMarkerHistory();
-        delete this._markers[key];
-        this._selectedMarkers.delete(key);
-        if (this._pendingDeviceKey === key) this._pendingDeviceKey = null;
-        if (this._pendingSubSpot?.key === key) this._pendingSubSpot = null;
-        if (this._pendingLightPath?.key === key) this._pendingLightPath = null;
-        this._saveMarkers();
-        this._refresh3DMarkerOverlay();
-        this._refreshDeviceRow(key);
+        this._removeMarkerByKey(event.currentTarget.dataset.remove);
       });
     });
 
@@ -4779,10 +4884,12 @@ class HomeAssistant3DFloorplan extends HTMLElement {
     const rowByKey = new Map(rows.map((row) => [row.key, row]));
     const performanceLines = this._yamlPerformanceSettings();
     const ambientLines = this._yamlAmbientDarkness();
+    const bindingLines = this._yamlBindingLines();
     const defaultViewLines = this._yamlDefaultView(this._modelDefaultViews?.[this._activeFloorId || "default"], "");
     if (this._hasMultipleFloors()) {
       return [
         ...performanceLines,
+        ...bindingLines,
         ...ambientLines,
         "floors:",
         ...this._floors.flatMap((floor) => {
@@ -4861,11 +4968,12 @@ class HomeAssistant3DFloorplan extends HTMLElement {
     const markers = this._yamlMarkersForFloor(this._activeFloorId, rowByKey);
     const zones = this._yamlZonesForFloor(this._activeFloorId);
 
-    if (!markers.length && !zones.length && !defaultViewLines.length) return "markers: []";
+    if (!markers.length && !zones.length && !defaultViewLines.length && !bindingLines.length) return "markers: []";
 
     return [
       ...performanceLines,
       ...defaultViewLines,
+      ...bindingLines,
       ...(markers.length
         ? [
             "markers:",
@@ -4991,6 +5099,7 @@ class HomeAssistant3DFloorplan extends HTMLElement {
   _yamlMarkersForFloor(floorId, rowByKey) {
     const floorMarkers = floorId === this._activeFloorId ? this._markers : this._floorMarkers[floorId] || {};
     return Object.entries(floorMarkers)
+      .filter(([, marker]) => !marker?._autoHaId)
       .map(([key, marker]) => {
         const row = rowByKey.get(key);
         const displayPoint = Number.isFinite(Number(marker.z)) ? this._modelToDisplayPoint(marker) : marker;
@@ -5229,6 +5338,584 @@ class HomeAssistant3DFloorplan extends HTMLElement {
     return value.filter((item) => item && typeof item === "object" && !Array.isArray(item) && String(item.object_name || "").trim());
   }
 
+  _parseHaMetadataFromModel(model) {
+    let raw = null;
+    model?.traverse?.((object) => {
+      if (raw) return;
+      const value = object?.userData?.ha;
+      if (!value) return;
+      if (typeof value === "string") {
+        try { raw = JSON.parse(value); } catch (error) { raw = null; }
+      } else if (typeof value === "object") {
+        raw = value;
+      }
+    });
+    return this._normalizeHaMetadata(raw);
+  }
+
+  _normalizeHaMetadata(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    if (!Array.isArray(raw.rooms) || !Array.isArray(raw.controls)) return null;
+    const rooms = raw.rooms
+      .filter((room) => room && room.id && Array.isArray(room.polygon) && room.polygon.length >= 3)
+      .map((room) => ({ ...room }));
+    const roomIds = new Set(rooms.map((room) => String(room.id)));
+    const controls = raw.controls
+      .filter((control) => control && control.id && control.role && roomIds.has(String(control.room || "")))
+      .map((control) => ({ ...control }));
+    return { ...raw, rooms, controls };
+  }
+
+  _modelRoomList() {
+    return Array.isArray(this._modelMeta?.rooms) ? this._modelMeta.rooms : [];
+  }
+
+  _modelControlList() {
+    return Array.isArray(this._modelMeta?.controls) ? this._modelMeta.controls : [];
+  }
+
+  _compatibleDomainsForControl(control) {
+    if (Array.isArray(control?.domains) && control.domains.length) return control.domains.map((d) => String(d));
+    if (control?.role === "light") return ["light", "switch", "input_boolean", "light_group"];
+    if (control?.role === "cover") return ["cover", "binary_sensor", "switch", "input_boolean"];
+    if (control?.role === "sensor") return ["sensor", "binary_sensor", "input_number"];
+    if (control?.role === "device") return ["media_player", "switch", "light", "fan", "remote", "climate", "input_boolean", "button", "scene", "script"];
+    return [];
+  }
+
+  _compatibleBindingRows(control) {
+    const domains = new Set(this._compatibleDomainsForControl(control));
+    const mappedArea = String(this._roomAreas?.[control?.room] || "");
+    const rows = (this._deviceRows ? this._deviceRows() : []).filter((row) => domains.has(row.domain));
+    return rows
+      .map((row) => ({
+        row,
+        inArea: Boolean(mappedArea && (row.areaId === mappedArea || row.areaId === mappedArea.toLowerCase())),
+      }))
+      .sort((a, b) => Number(b.inArea) - Number(a.inArea) || String(a.row.name).localeCompare(String(b.row.name)));
+  }
+
+  _haAreaOptions(selectedAreaId) {
+    const areas = (this._areas || [])
+      .map((area) => ({ id: String(area.area_id || area.id || ""), name: String(area.name || area.area_id || area.id || "") }))
+      .filter((area) => area.id)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const selected = String(selectedAreaId || "");
+    const options = [`<option value="">Not mapped</option>`];
+    for (const area of areas) {
+      options.push(`<option value="${this._escape(area.id)}" ${area.id === selected ? "selected" : ""}>${this._escape(area.name || area.id)}</option>`);
+    }
+    if (selected && !areas.some((area) => area.id === selected)) {
+      options.push(`<option value="${this._escape(selected)}" selected>${this._escape(selected)} (not found)</option>`);
+    }
+    return options.join("");
+  }
+
+  _bindingControlRow(control) {
+    const id = String(control.id);
+    const current = String(this._bindings?.[id] || "");
+    const candidates = this._compatibleBindingRows(control);
+    const options = [`<option value="">Unbound</option>`];
+    let currentIncluded = false;
+    for (const { row } of candidates) {
+      const selected = row.entityId === current;
+      if (selected) currentIncluded = true;
+      options.push(`<option value="${this._escape(row.entityId)}" ${selected ? "selected" : ""}>${this._escape(row.name)}${row.areaName ? ` — ${this._escape(row.areaName)}` : ""}</option>`);
+    }
+    if (current && !currentIncluded) {
+      const friendly = this._hass?.states?.[current]?.attributes?.friendly_name || current;
+      options.push(`<option value="${this._escape(current)}" selected>${this._escape(friendly)} — not found/incompatible</option>`);
+    }
+    const stateObj = current ? this._hass?.states?.[current] : null;
+    const status = current ? (stateObj ? (this._isOffline(stateObj.state) ? "Offline" : "Bound") : "Entity not found") : "Unbound";
+    const icon = this._controlRoleIcon(control.role);
+    const statusClass = status === "Bound" ? "is-bound" : status === "Unbound" ? "is-unbound" : "is-warning";
+    return `
+      <div class="binding-row ${statusClass}" data-binding-row="${this._escape(id)}">
+        <div class="binding-row-head">
+          <span class="binding-role-icon"><ha-icon icon="${this._escape(icon)}"></ha-icon></span>
+          <span class="binding-row-title">
+            <strong>${this._escape(control.name || id)}</strong>
+            <small>${this._escape(control.role)} · ${this._escape(id)}</small>
+          </span>
+          <span class="binding-status">${this._escape(status)}</span>
+        </div>
+        <select data-binding-id="${this._escape(id)}" aria-label="Entity for ${this._escape(control.name || id)}">${options.join("")}</select>
+      </div>
+    `;
+  }
+
+  _bindingsPanelInner() {
+    const meta = this._modelMeta;
+    if (!meta) {
+      return `<div class="bindings-empty">${this._modelMetaLoaded ? "No HA metadata found in this model. Use the Markers tab for manual placement." : "Waiting for model metadata…"}</div>`;
+    }
+    const rooms = this._modelRoomList();
+    const controls = this._modelControlList();
+    const groups = new Map(rooms.map((room) => [String(room.id), []]));
+    const unassigned = [];
+    for (const control of controls) {
+      const roomId = String(control.room || "");
+      if (groups.has(roomId)) groups.get(roomId).push(control);
+      else unassigned.push(control);
+    }
+    const boundCount = controls.filter((control) => this._bindings?.[control.id]).length;
+    const mappedRooms = rooms.filter((room) => this._roomAreas?.[room.id]).length;
+    const roomSections = rooms.map((room) => {
+      const roomId = String(room.id);
+      const selectedArea = String(this._roomAreas?.[roomId] || "");
+      const rows = groups.get(roomId) || [];
+      return `
+        <section class="binding-group" data-binding-room="${this._escape(roomId)}">
+          <div class="binding-group-head">
+            <div class="binding-group-title">
+              <strong>${this._escape(room.name || roomId)}</strong>
+              <small>${this._escape(roomId)}${room.view ? " · camera view" : ""}</small>
+            </div>
+            <label class="binding-room-area">
+              <span>HA area</span>
+              <select data-room-area="${this._escape(roomId)}" aria-label="HA area for ${this._escape(room.name || roomId)}">${this._haAreaOptions(selectedArea)}</select>
+            </label>
+          </div>
+          ${rows.map((control) => this._bindingControlRow(control)).join("") || `<div class="binding-none">No predefined controls</div>`}
+        </section>
+      `;
+    }).join("");
+    const unassignedHtml = unassigned.length
+      ? `<section class="binding-group"><div class="binding-group-head"><div class="binding-group-title"><strong>Other controls</strong><small>No matching room</small></div></div>${unassigned.map((control) => this._bindingControlRow(control)).join("")}</section>`
+      : "";
+    const knownControlIds = new Set(controls.map((control) => String(control.id)));
+    const knownRoomIds = new Set(rooms.map((room) => String(room.id)));
+    const staleBindings = Object.entries(this._bindings || {}).filter(([id, entityId]) => String(entityId || "").trim() && !knownControlIds.has(id));
+    const staleRooms = Object.entries(this._roomAreas || {}).filter(([id, areaId]) => String(areaId || "").trim() && !knownRoomIds.has(id));
+    const staleHtml = staleBindings.length || staleRooms.length
+      ? `<section class="binding-group binding-stale">
+          <div class="binding-group-title"><strong>Stale mappings</strong><small>Kept harmless; remove if no longer needed</small></div>
+          ${staleBindings.map(([id, entityId]) => `<div class="binding-stale-row"><code>${this._escape(id)}</code> → ${this._escape(entityId)} <button type="button" data-remove-stale-binding="${this._escape(id)}">Remove</button></div>`).join("")}
+          ${staleRooms.map(([id, areaId]) => `<div class="binding-stale-row"><code>${this._escape(id)}</code> → area ${this._escape(areaId)} <button type="button" data-remove-stale-room="${this._escape(id)}">Remove</button></div>`).join("")}
+        </section>`
+      : "";
+    return `
+      <div class="bindings-summary">
+        <strong>${boundCount} / ${controls.length} controls connected</strong>
+        <small>${mappedRooms} / ${rooms.length} rooms mapped · ${this._escape(this._activeFloor()?.model || this._config.model || "")}</small>
+      </div>
+      <div class="bindings-list">
+        ${roomSections}${unassignedHtml}${staleHtml}
+      </div>
+      <div class="bindings-hint">Pick the HA area for each room and the entity for each model item. Changes are saved automatically and included in Copy YAML.</div>
+    `;
+  }
+
+  _refreshBindingsPanel() {
+    const panel = this.shadowRoot?.querySelector("[data-bindings-panel]");
+    if (panel) {
+      const scrollTop = panel.scrollTop;
+      panel.innerHTML = this._bindingsPanelInner();
+      panel.scrollTop = scrollTop;
+      this._bindBindingsPanel();
+    }
+    const status = this.shadowRoot?.querySelector("[data-sidebar-status]");
+    if (status && this._sidebarTab === "bindings") {
+      const controls = this._modelControlList();
+      const rooms = this._modelRoomList();
+      const bound = controls.filter((control) => this._bindings?.[control.id]).length;
+      const mapped = rooms.filter((room) => this._roomAreas?.[room.id]).length;
+      status.textContent = `Areas - ${bound}/${controls.length} controls / ${mapped}/${rooms.length} rooms`;
+    }
+  }
+
+  _bindBindingsPanel() {
+    const root = this.shadowRoot;
+    if (!root) return;
+    root.querySelectorAll("[data-binding-id]").forEach((select) => {
+      select.addEventListener("change", (event) => {
+        event.stopPropagation();
+        const id = event.currentTarget.dataset.bindingId;
+        const entityId = event.currentTarget.value;
+        if (!id) return;
+        if (entityId) this._bindings[id] = entityId;
+        else delete this._bindings[id];
+        this._saveBindings();
+        this._syncAutoMarkers();
+        this._refresh3DMarkerOverlay();
+        this._refreshBindingsPanel();
+        this._requestRender();
+      });
+      select.addEventListener("pointerdown", (event) => event.stopPropagation());
+    });
+    root.querySelectorAll("[data-room-area]").forEach((select) => {
+      select.addEventListener("change", (event) => {
+        event.stopPropagation();
+        const roomId = event.currentTarget.dataset.roomArea;
+        const areaId = event.currentTarget.value;
+        if (!roomId) return;
+        if (areaId) this._roomAreas[roomId] = areaId;
+        else delete this._roomAreas[roomId];
+        this._saveRoomAreas();
+        this._refreshBindingsPanel();
+      });
+      select.addEventListener("pointerdown", (event) => event.stopPropagation());
+    });
+    root.querySelectorAll("[data-remove-stale-binding]").forEach((button) => {
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        delete this._bindings[event.currentTarget.dataset.removeStaleBinding];
+        this._saveBindings();
+        this._syncAutoMarkers();
+        this._refresh3DMarkerOverlay();
+        this._refreshBindingsPanel();
+      });
+    });
+    root.querySelectorAll("[data-remove-stale-room]").forEach((button) => {
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        delete this._roomAreas[event.currentTarget.dataset.removeStaleRoom];
+        this._saveRoomAreas();
+        this._refreshBindingsPanel();
+      });
+    });
+  }
+
+  _manualMarkersOnly(markers = this._markers) {
+    return Object.fromEntries(Object.entries(markers || {}).filter(([, marker]) => !marker?._autoHaId));
+  }
+
+  _syncAutoMarkers() {
+    if (!this._autoMarkerKeys) this._autoMarkerKeys = new Set();
+    for (const key of [...this._autoMarkerKeys]) {
+      if (this._markers?.[key]?._autoHaId) delete this._markers[key];
+    }
+    this._autoMarkerKeys.clear();
+    if (this._config.auto_controls === false) return;
+    for (const control of this._modelControlList()) {
+      const role = control.role;
+      if (!["light", "sensor", "device"].includes(role)) continue;
+      if (role === "device" && control.target) continue;
+      const entityId = String(this._bindings?.[control.id] || "");
+      if (!entityId) continue;
+      if (this._markers?.[entityId] && !this._markers[entityId]._autoHaId) continue;
+      const position = Array.isArray(control.position) ? control.position : null;
+      if (!position || position.length < 3 || position.slice(0, 3).some((value) => !Number.isFinite(Number(value)))) continue;
+      const lightType = role === "light" ? (this._normalizeLightType(control.light_type || control.lightType) || "spot") : null;
+      const marker = {
+        key: entityId,
+        entityId,
+        name: control.name || entityId,
+        icon: control.icon || "",
+        markerDisplay: this._normalizeMarkerDisplay(control.display || control.marker_display || (role === "sensor" ? "value" : "auto")),
+        tapAction: this._normalizeMarkerAction(control.tap_action || control.tapAction, "tap"),
+        holdAction: this._normalizeMarkerAction(control.hold_action || control.holdAction, "hold"),
+        navigationPath: "",
+        lightIntensity: this._normalizeLightIntensity(control.light_intensity ?? control.lightIntensity ?? (role === "light" ? 100 : 0)),
+        lightType: lightType || "",
+        lightRadius: control.light_radius ?? control.lightRadius ?? "",
+        lightPreset: control.light_preset || "",
+        renderParams: control.render_params || {},
+        subSpots: [],
+        lightPath: [],
+        lightShape: "path",
+        lightRect: { width: 100, depth: 80, angle: 0 },
+        colorThresholds: this._normalizeColorThresholds(control.color_thresholds || control.colorThresholds),
+        x: Number(position[0]),
+        y: Number(position[1]),
+        z: Number(position[2]),
+        _autoHaId: control.id,
+        _autoRole: role,
+      };
+      this._markers[entityId] = marker;
+      this._autoMarkerKeys.add(entityId);
+    }
+  }
+
+  _autoInteractiveConfigs() {
+    if (this._config.auto_controls === false) return [];
+    return this._modelControlList()
+      .filter((control) => control.role === "device" && control.target)
+      .map((control) => ({
+        object_name: control.target,
+        entity: "",
+        _bindId: control.id,
+        tap_action: control.tap_action || control.tapAction || "toggle",
+        hold_action: control.hold_action || control.holdAction || "more-info",
+        state_styles: control.state_styles || control.stateStyles || {},
+      }));
+  }
+
+  _coverTargetFraction(stateObj) {
+    if (!stateObj) return 0;
+    const state = String(stateObj.state ?? "").toLowerCase();
+    const attrs = stateObj.attributes || {};
+    const currentPosition = Number(attrs.current_position);
+    const hasPosition = Number.isFinite(currentPosition);
+    if (["open", "opening", "closed", "closing"].includes(state)) {
+      if (hasPosition) return Math.max(0, Math.min(1, currentPosition / 100));
+      return state === "open" || state === "opening" ? 1 : 0;
+    }
+    if (["on", "unlocked", "active", "detected", "home", "playing"].includes(state)) return 1;
+    if (["off", "locked", "inactive", "clear", "none", "not_home", "paused", "standby", "idle"].includes(state)) return 0;
+    const numeric = Number(stateObj.state);
+    if (Number.isFinite(numeric)) return Math.max(0, Math.min(1, numeric > 1 ? numeric / 100 : numeric));
+    return 0;
+  }
+
+  _buildAutoCoverAnimations(model, THREE) {
+    if (this._config.auto_controls === false) return [];
+    return this._modelControlList()
+      .filter((control) => control.role === "cover" && Array.isArray(control.motions) && control.motions.length)
+      .map((control) => {
+        const motions = [];
+        for (const rawMotion of control.motions) {
+          const node = rawMotion?.target ? model.getObjectByName(rawMotion.target) : null;
+          if (!node) continue;
+          const type = rawMotion.type === "slide" ? "slide" : rawMotion.type === "hinge" ? "hinge" : "";
+          if (!type) continue;
+          const motion = {
+            node,
+            type,
+            basePosition: node.position.clone(),
+            baseQuaternion: node.quaternion.clone(),
+          };
+          if (type === "hinge") {
+            const axis = Array.isArray(rawMotion.axis) && rawMotion.axis.length >= 3
+              ? new THREE.Vector3(Number(rawMotion.axis[0]) || 0, Number(rawMotion.axis[1]) || 0, Number(rawMotion.axis[2]) || 0)
+              : new THREE.Vector3(0, 1, 0);
+            if (!axis.lengthSq()) axis.set(0, 1, 0);
+            motion.axis = axis.normalize();
+            motion.openDeg = Number.isFinite(Number(rawMotion.open_deg)) ? Number(rawMotion.open_deg) : 0;
+            motion.closedDeg = Number.isFinite(Number(rawMotion.closed_deg)) ? Number(rawMotion.closed_deg) : 0;
+          } else {
+            const readVector = (value) => {
+              const list = Array.isArray(value) && value.length >= 3 ? value : [0, 0, 0];
+              return new THREE.Vector3(Number(list[0]) || 0, Number(list[1]) || 0, Number(list[2]) || 0);
+            };
+            motion.closedOffset = readVector(rawMotion.closed_offset);
+            motion.openOffset = readVector(rawMotion.open_offset);
+          }
+          motions.push(motion);
+        }
+        if (!motions.length) return null;
+        return {
+          _haAuto: true,
+          bindId: control.id,
+          entity: "",
+          type: "cover",
+          duration: Math.max(0.1, Number(control.duration) || 0.8),
+          motions,
+          value: null,
+          applied: false,
+        };
+      })
+      .filter(Boolean);
+  }
+
+  _applyCoverAnimation(anim, THREE, value) {
+    if (!anim?._tempVec) anim._tempVec = new THREE.Vector3();
+    if (!anim?._tempQuat) anim._tempQuat = new THREE.Quaternion();
+    const clamped = Math.max(0, Math.min(1, Number(value) || 0));
+    for (const motion of anim.motions || []) {
+      if (motion.type === "hinge") {
+        const degrees = motion.closedDeg + (motion.openDeg - motion.closedDeg) * clamped;
+        anim._tempQuat.setFromAxisAngle(motion.axis, degrees * Math.PI / 180);
+        motion.node.quaternion.copy(motion.baseQuaternion).multiply(anim._tempQuat);
+      } else if (motion.type === "slide") {
+        anim._tempVec.copy(motion.closedOffset).lerp(motion.openOffset, clamped);
+        motion.node.position.copy(motion.basePosition).add(anim._tempVec);
+      }
+    }
+  }
+
+  _pointInPolygon2D(px, py, polygon) {
+    if (!Array.isArray(polygon) || polygon.length < 3) return false;
+    let inside = false;
+    for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+      const xi = Number(polygon[i]?.[0]);
+      const yi = Number(polygon[i]?.[1]);
+      const xj = Number(polygon[j]?.[0]);
+      const yj = Number(polygon[j]?.[1]);
+      if (![xi, yi, xj, yj].every(Number.isFinite)) continue;
+      const intersects = ((yi > py) !== (yj > py)) && (px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi);
+      if (intersects) inside = !inside;
+    }
+    return inside;
+  }
+
+  _findRoomAtModelPoint(point) {
+    const meta = this._modelMeta;
+    if (!meta || !point) return null;
+    const axes = Array.isArray(meta.floor_axes) && meta.floor_axes.length >= 2 ? meta.floor_axes : ["x", "z"];
+    const vertical = meta.vertical_axis || "y";
+    const verticalValue = Number(point?.[vertical]);
+    const first = Number(point?.[axes[0]]);
+    const second = Number(point?.[axes[1]]);
+    if (![verticalValue, first, second].every(Number.isFinite)) return null;
+    for (const room of this._modelRoomList()) {
+      if (!Array.isArray(room.polygon) || room.polygon.length < 3) continue;
+      const floorY = Number(room.elevation) || 0;
+      const height = Number(room.height);
+      if (Number.isFinite(height) && height > 0 && (verticalValue < floorY - 0.05 || verticalValue > floorY + height + 0.05)) continue;
+      if (this._pointInPolygon2D(first, second, room.polygon)) return room;
+    }
+    return null;
+  }
+
+  _focusRoomModel(roomId) {
+    const viewer = this._modelViewer;
+    const room = this._modelRoomList().find((item) => String(item.id) === String(roomId));
+    if (!viewer?.camera || !viewer?.controls || !room) return false;
+    let view = this._normalizeModelView(room.view);
+    if (!view) {
+      const orbit = Array.isArray(room.orbit) && room.orbit.length >= 3 ? room.orbit : null;
+      if (!orbit || !orbit.slice(0, 3).every((value) => Number.isFinite(Number(value)))) return false;
+      view = this._normalizeModelView({
+        position: viewer.camera.position.toArray(),
+        target: orbit.slice(0, 3),
+        zoom: viewer.camera.zoom,
+      });
+    }
+    if (!view) return false;
+    this._activeRoomId = String(room.id);
+    this._animateModelCameraView(view, viewer.camera, viewer.controls);
+    this._showModelStatus(room.name ? `Room: ${room.name}` : "Room view");
+    return true;
+  }
+
+  _yamlBindingLines() {
+    const lines = [];
+    const bindings = Object.entries(this._bindings || {})
+      .filter(([, entityId]) => String(entityId || "").trim())
+      .sort(([a], [b]) => String(a).localeCompare(String(b)));
+    if (bindings.length) {
+      lines.push("bindings:");
+      for (const [id, entityId] of bindings) {
+        lines.push(`  ${id}: ${this._yamlScalar(entityId)}`);
+      }
+    }
+    const roomAreas = Object.entries(this._roomAreas || {})
+      .filter(([, areaId]) => String(areaId || "").trim())
+      .sort(([a], [b]) => String(a).localeCompare(String(b)));
+    if (roomAreas.length) {
+      lines.push("room_areas:");
+      for (const [id, areaId] of roomAreas) {
+        lines.push(`  ${id}: ${this._yamlScalar(areaId)}`);
+      }
+    }
+    return lines;
+  }
+
+  _controlRoleIcon(role) {
+    if (role === "light") return "mdi:lightbulb";
+    if (role === "cover") return "mdi:door";
+    if (role === "sensor") return "mdi:eye";
+    if (role === "device") return "mdi:devices";
+    return "mdi:shape";
+  }
+
+  _buildRoomOverlayButtons(layer, THREE) {
+    if (!layer) return [];
+    layer.innerHTML = "";
+    return this._modelRoomList().flatMap((room) => {
+      const orbit = Array.isArray(room.orbit) && room.orbit.length >= 3 ? room.orbit : null;
+      if (!orbit || !orbit.slice(0, 3).every((value) => Number.isFinite(Number(value)))) return [];
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "room-overlay-label";
+      button.dataset.roomOverlayId = String(room.id);
+      button.title = `Scroll to ${room.name || room.id} in the Areas panel`;
+      button.textContent = room.name || room.id;
+      button.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        this._scrollAreasPanelTo(`[data-binding-room="${this._cssEscape(room.id)}"]`);
+      });
+      layer.appendChild(button);
+      return [{ button, position: new THREE.Vector3(Number(orbit[0]), Number(orbit[1]), Number(orbit[2])) }];
+    });
+  }
+
+  _buildControlOverlayButtons(layer, THREE) {
+    if (!layer) return [];
+    layer.innerHTML = "";
+    return this._modelControlList().flatMap((control) => {
+      const position = Array.isArray(control.position) && control.position.length >= 3 ? control.position : null;
+      if (!position || !position.slice(0, 3).every((value) => Number.isFinite(Number(value)))) return [];
+      const button = document.createElement("button");
+      button.type = "button";
+      const bound = Boolean(this._bindings?.[control.id]);
+      button.className = `control-overlay-pin role-${control.role || "device"} ${bound ? "is-bound" : "is-unbound"}`;
+      button.dataset.controlOverlayId = String(control.id);
+      button.title = `${control.role || "control"}: ${control.name || control.id} (${control.id})`;
+      button.innerHTML = `<ha-icon icon="${this._escape(this._controlRoleIcon(control.role))}"></ha-icon><span>${this._escape(control.name || control.id)}</span>`;
+      button.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        this._scrollAreasPanelTo(`[data-binding-row="${this._cssEscape(control.id)}"]`);
+      });
+      layer.appendChild(button);
+      return [{
+        button,
+        position: new THREE.Vector3(Number(position[0]), Number(position[1]), Number(position[2])),
+      }];
+    });
+  }
+
+  _updateProjectedOverlayButtons(buttons, camera, container) {
+    if (!buttons?.length) return;
+    const rect = container.getBoundingClientRect?.();
+    const width = rect?.width || container.clientWidth || 1;
+    const height = rect?.height || container.clientHeight || 1;
+    for (const item of buttons) {
+      const point = item.position.clone().project(camera);
+      const visible = point.z > -1 && point.z < 1 && point.x > -1.25 && point.x < 1.25 && point.y > -1.25 && point.y < 1.25;
+      item.button.hidden = !visible;
+      if (!visible) continue;
+      const x = (point.x * 0.5 + 0.5) * width;
+      const y = (-point.y * 0.5 + 0.5) * height;
+      item.button.style.transform = `translate(${x}px, ${y}px) translate(-50%, -50%)`;
+    }
+  }
+
+  _scrollAreasPanelTo(selector) {
+    const panel = this.shadowRoot?.querySelector(".bindings-panel");
+    const target = this.shadowRoot?.querySelector(selector);
+    if (!panel || !target) return;
+    const panelRect = panel.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const top = Math.max(0, targetRect.top - panelRect.top + panel.scrollTop - 8);
+    if (typeof panel.scrollTo === "function") panel.scrollTo({ top, behavior: "smooth" });
+    else panel.scrollTop = top;
+    target.classList.remove("binding-flash");
+    void target.offsetWidth;
+    target.classList.add("binding-flash");
+  }
+
+  _createRoomHighlightGeometry(THREE, room) {
+    const meta = this._modelMeta;
+    const axes = Array.isArray(meta?.floor_axes) && meta.floor_axes.length >= 2 ? meta.floor_axes : ["x", "z"];
+    const vertical = meta?.vertical_axis || "y";
+    const polygon = (Array.isArray(room?.polygon) ? room.polygon : [])
+      .map((point) => [Number(point?.[0]), Number(point?.[1])])
+      .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b));
+    if (polygon.length < 3) return null;
+    const points2d = polygon.map(([a, b]) => new THREE.Vector2(a, b));
+    const indices = THREE.ShapeUtils?.triangulateShape ? THREE.ShapeUtils.triangulateShape(points2d, []).flat() : [];
+    if (!indices.length) return null;
+    const floor = (Number(room.elevation) || 0) + 0.03;
+    const positions = [];
+    for (const [a, b] of polygon) {
+      const point = { x: 0, y: 0, z: 0 };
+      point[axes[0]] = a;
+      point[axes[1]] = b;
+      point[vertical] = floor;
+      positions.push(point.x, point.y, point.z);
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals?.();
+    return geometry;
+  }
+
   async _renderModelViewer(modelUrl) {
     const container = this.shadowRoot?.querySelector("[data-model-viewer]");
     const status = this.shadowRoot?.querySelector("[data-model-status]");
@@ -5237,6 +5924,7 @@ class HomeAssistant3DFloorplan extends HTMLElement {
     const renderToken = ++this._modelRenderToken;
     this._modelLoadingUrl = modelUrl;
     this._modelLoadFailedUrl = "";
+    this._modelMetaLoaded = false;
     let renderer = null;
 
     try {
@@ -5329,9 +6017,47 @@ class HomeAssistant3DFloorplan extends HTMLElement {
       this._modelLoadingUrl = "";
 
       scene.add(model);
+      this._modelMeta = this._parseHaMetadataFromModel(model);
+      this._modelMetaLoaded = true;
+      this._syncAutoMarkers();
+      this._refreshBindingsPanel();
       const zoneGroup = new THREE.Group();
       zoneGroup.renderOrder = 1;
       scene.add(zoneGroup);
+
+      // Hover highlight overlay for room floors (user mode)
+      const roomHighlightMaterial = new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.22,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      const roomHighlightMesh = new THREE.Mesh(new THREE.BufferGeometry(), roomHighlightMaterial);
+      roomHighlightMesh.visible = false;
+      roomHighlightMesh.renderOrder = 2.1;
+      scene.add(roomHighlightMesh);
+      let hoveredRoomId = "";
+      const setRoomHoverHighlight = (room) => {
+        const nextId = room ? String(room.id) : "";
+        if (nextId === hoveredRoomId) return;
+        hoveredRoomId = nextId;
+        if (!room) {
+          roomHighlightMesh.visible = false;
+          this._requestRender();
+          return;
+        }
+        const geometry = this._createRoomHighlightGeometry(THREE, room);
+        if (!geometry) {
+          roomHighlightMesh.visible = false;
+          this._requestRender();
+          return;
+        }
+        roomHighlightMesh.geometry.dispose();
+        roomHighlightMesh.geometry = geometry;
+        roomHighlightMesh.visible = true;
+        this._requestRender();
+      };
 
       // --- Animated 3D Objects ---
       const activeFloorForAnim = this._activeFloor();
@@ -5370,10 +6096,14 @@ class HomeAssistant3DFloorplan extends HTMLElement {
           originalZ: mesh.position.z,
         };
       }).filter(Boolean);
+      animatedObjects.push(...this._buildAutoCoverAnimations(model, THREE));
       let animLastTime = performance.now();
 
       // --- Interactive 3D Objects ---
-      const interactiveConfigs = this._modelObjectConfigs(activeFloorForAnim.interactive_objects || this._config.interactive_objects);
+      const interactiveConfigs = [
+        ...this._modelObjectConfigs(activeFloorForAnim.interactive_objects || this._config.interactive_objects),
+        ...this._autoInteractiveConfigs(),
+      ];
       const interactiveObjectMap = new Map(); // mesh → config
       const interactiveNameMap = new Map();   // object_name → { mesh, config, originalMaterials }
       for (const iObj of interactiveConfigs) {
@@ -5397,7 +6127,8 @@ class HomeAssistant3DFloorplan extends HTMLElement {
           root: mesh,
           meshes,
           config: iObj,
-          entity: iObj.entity,
+          entity: iObj.entity || "",
+          bindId: iObj._bindId || "",
           tapAction: iObj.tap_action || "toggle",
           holdAction: iObj.hold_action || "more-info",
           navigationPath: this._normalizeNavigationPath(iObj.navigation_path || iObj.navigationPath),
@@ -5417,7 +6148,8 @@ class HomeAssistant3DFloorplan extends HTMLElement {
       const applyInteractiveStyles = () => {
         let changed = false;
         for (const [, entry] of interactiveNameMap) {
-          const entityState = this._hass?.states?.[entry.entity]?.state || "";
+          const entityId = entry.bindId ? (this._bindings?.[entry.bindId] || "") : entry.entity;
+          const entityState = entityId ? (this._hass?.states?.[entityId]?.state || "") : "";
           if (entityState === entry.lastAppliedState) continue;
           entry.lastAppliedState = entityState;
           changed = true;
@@ -5472,6 +6204,10 @@ class HomeAssistant3DFloorplan extends HTMLElement {
       status.hidden = this._mode !== "edit";
       if (this._mode === "edit") status.textContent = "Select an entity, then click the 3D model to place it.";
 
+      const roomOverlayLayer = container.querySelector("[data-room-overlay-layer]");
+      const controlOverlayLayer = container.querySelector("[data-control-overlay-layer]");
+      const roomOverlayButtons = this._buildRoomOverlayButtons(roomOverlayLayer, THREE);
+      const controlOverlayButtons = this._buildControlOverlayButtons(controlOverlayLayer, THREE);
       const markerLayer = container.querySelector("[data-model-marker-layer]");
       const markerButtons = this._build3DMarkerButtons(markerLayer, THREE, camera);
       const raycaster = new THREE.Raycaster();
@@ -5483,11 +6219,15 @@ class HomeAssistant3DFloorplan extends HTMLElement {
       });
       const modelBounds = new THREE.Box3().setFromObject(model);
 
-      // Cursor feedback for interactive objects
-      if (interactiveObjectMap.size > 0) {
+      // Cursor feedback for interactive objects + room hover highlight
+      if (interactiveObjectMap.size > 0 || this._modelRoomList().length > 0) {
         const hoverPointer = new THREE.Vector2();
         renderer.domElement.addEventListener("pointermove", (event) => {
-          if (this._mode === "edit") { renderer.domElement.style.cursor = ""; return; }
+          if (this._mode === "edit") {
+            renderer.domElement.style.cursor = "";
+            setRoomHoverHighlight(null);
+            return;
+          }
           const rect = renderer.domElement.getBoundingClientRect();
           hoverPointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
           hoverPointer.y = -(((event.clientY - rect.top) / rect.height) * 2 - 1);
@@ -5502,7 +6242,16 @@ class HomeAssistant3DFloorplan extends HTMLElement {
             }
             if (found) break;
           }
-          renderer.domElement.style.cursor = found ? "pointer" : "";
+          let hoverRoom = null;
+          if (this._config.rooms_enabled !== false && hits.length) {
+            hoverRoom = this._findRoomAtModelPoint(hits[0].point);
+          }
+          setRoomHoverHighlight(hoverRoom);
+          renderer.domElement.style.cursor = found || hoverRoom ? "pointer" : "";
+        });
+        renderer.domElement.addEventListener("pointerleave", () => {
+          setRoomHoverHighlight(null);
+          renderer.domElement.style.cursor = "";
         });
       }
 
@@ -5531,10 +6280,54 @@ class HomeAssistant3DFloorplan extends HTMLElement {
                 obj = obj.parent;
               }
               if (entry) {
+                const entityId = entry.bindId ? (this._bindings?.[entry.bindId] || "") : entry.entity;
+                if (!entityId) {
+                  pointerStart = null;
+                  return;
+                }
                 const elapsed = performance.now() - pointerStart.time;
                 const holdMs = Math.max(250, Number(this._config.marker_hold_ms) || 650);
                 const action = elapsed >= holdMs ? entry.holdAction : entry.tapAction;
-                this._runInteractiveObjectAction(action, entry.entity, entry.navigationPath);
+                this._runInteractiveObjectAction(action, entityId, entry.navigationPath);
+                pointerStart = null;
+                return;
+              }
+            }
+          }
+        }
+
+        // --- Room click -> predefined camera view / orbit target (user mode) ---
+        if (this._mode !== "edit" && this._config.rooms_enabled !== false && pointerStart) {
+          const moved = Math.hypot(event.clientX - pointerStart.x, event.clientY - pointerStart.y) > 5;
+          if (!moved) {
+            const rect = renderer.domElement.getBoundingClientRect();
+            pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+            pointer.y = -(((event.clientY - rect.top) / rect.height) * 2 - 1);
+            raycaster.setFromCamera(pointer, camera);
+            const hit = raycaster.intersectObjects(pickableObjects, true)[0];
+            if (hit) {
+              const room = this._findRoomAtModelPoint(hit.point);
+              if (room && this._focusRoomModel(room.id)) {
+                pointerStart = null;
+                return;
+              }
+            }
+          }
+        }
+
+        // --- Areas tab: click a room in the 3D view to scroll its sidebar section (no camera change) ---
+        if (this._mode === "edit" && this._sidebarTab === "bindings" && !this._sidebarCollapsed && !this._pendingDeviceKey && !this._pendingLightPath && !this._pendingSubSpot && pointerStart) {
+          const moved = Math.hypot(event.clientX - pointerStart.x, event.clientY - pointerStart.y) > 5;
+          if (!moved) {
+            const rect = renderer.domElement.getBoundingClientRect();
+            pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+            pointer.y = -(((event.clientY - rect.top) / rect.height) * 2 - 1);
+            raycaster.setFromCamera(pointer, camera);
+            const hit = raycaster.intersectObjects(pickableObjects, true)[0];
+            if (hit) {
+              const room = this._findRoomAtModelPoint(hit.point);
+              if (room) {
+                this._scrollAreasPanelTo(`[data-binding-room="${this._cssEscape(room.id)}"]`);
                 pointerStart = null;
                 return;
               }
@@ -5618,6 +6411,27 @@ class HomeAssistant3DFloorplan extends HTMLElement {
           animLastTime = animNow;
           let anyAnimActive = false;
           for (const anim of animatedObjects) {
+            if (anim.type === "cover") {
+              const coverEntityId = this._bindings?.[anim.bindId] || anim.entity || "";
+              const coverStateObj = coverEntityId ? this._hass?.states?.[coverEntityId] : null;
+              if (!coverStateObj) continue;
+              const targetValue = this._coverTargetFraction(coverStateObj);
+              if (!anim.applied) {
+                anim.value = targetValue;
+                anim.applied = true;
+                this._applyCoverAnimation(anim, THREE, anim.value);
+                anyAnimActive = true;
+                continue;
+              }
+              if (Math.abs(targetValue - anim.value) > 0.001) {
+                const rate = 1 - Math.exp(-dt * 5 / Math.max(0.1, anim.duration || 0.8));
+                anim.value += (targetValue - anim.value) * rate;
+                if (Math.abs(targetValue - anim.value) <= 0.001) anim.value = targetValue;
+                this._applyCoverAnimation(anim, THREE, anim.value);
+                anyAnimActive = true;
+              }
+              continue;
+            }
             const entityState = this._hass?.states?.[anim.entity]?.state;
             const isActive = entityState === anim.stateOn;
             if (!isActive) continue;
@@ -5659,6 +6473,8 @@ class HomeAssistant3DFloorplan extends HTMLElement {
           this._update3DMarkerButtons(this._modelViewer?.markerButtons || markerButtons, THREE, camera, container);
           this._update3DZoneLabels(this._modelViewer?.zoneLabels || [], THREE, camera, container);
           this._update3DZonePointButtons(this._modelViewer?.zonePointButtons, THREE, camera, container);
+          this._updateProjectedOverlayButtons(roomOverlayButtons, camera, container);
+          this._updateProjectedOverlayButtons(controlOverlayButtons, camera, container);
         }
         renderer.render(scene, camera);
         // Draw axes gizmo on 2D canvas — project world-space axes onto camera plane
@@ -5724,6 +6540,9 @@ class HomeAssistant3DFloorplan extends HTMLElement {
         controls,
         resizeObserver,
         markerButtons,
+        roomOverlayButtons,
+        controlOverlayButtons,
+        roomHighlightMesh,
         zoneGroup,
         modelBounds,
         pickableObjects,
@@ -5741,6 +6560,7 @@ class HomeAssistant3DFloorplan extends HTMLElement {
       };
       this._applyZoneDrawingState();
       this._refresh3DZoneOverlay();
+      this._refreshBindingsPanel();
       animate();
       if (this._pendingMarkerFocus) {
         const pendingFocus = this._pendingMarkerFocus;
@@ -9873,7 +10693,9 @@ class HomeAssistant3DFloorplan extends HTMLElement {
 
         .model-marker-layer,
         .model-zone-label-layer,
-        .model-zone-point-layer {
+        .model-zone-point-layer,
+        .room-overlay-layer,
+        .control-overlay-layer {
           position: absolute;
           inset: 0;
           pointer-events: none;
@@ -9889,6 +10711,97 @@ class HomeAssistant3DFloorplan extends HTMLElement {
 
         .model-zone-label-layer {
           z-index: 4;
+        }
+
+        .room-overlay-layer,
+        .control-overlay-layer {
+          display: none;
+          overflow: hidden;
+        }
+
+        .room-overlay-layer.visible,
+        .control-overlay-layer.visible {
+          display: block;
+        }
+
+        .room-overlay-layer {
+          z-index: 2;
+        }
+
+        .control-overlay-layer {
+          z-index: 4;
+        }
+
+        .room-overlay-label,
+        .control-overlay-pin {
+          position: absolute;
+          left: 0;
+          top: 0;
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          border: 1px solid rgba(255, 255, 255, 0.42);
+          border-radius: 999px;
+          background: rgba(15, 23, 42, 0.78);
+          color: #fff;
+          cursor: pointer;
+          font: inherit;
+          font-size: 11px;
+          font-weight: 700;
+          padding: 3px 8px;
+          white-space: nowrap;
+          pointer-events: auto;
+          box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+        }
+
+        .room-overlay-label:hover,
+        .control-overlay-pin:hover {
+          background: var(--primary-color, #03a9f4);
+          border-color: rgba(255, 255, 255, 0.8);
+          z-index: 6;
+        }
+
+        .control-overlay-pin {
+          font-size: 10px;
+          padding: 2px 7px;
+          opacity: 0.9;
+        }
+
+        .control-overlay-pin ha-icon {
+          --mdc-icon-size: 13px;
+          display: block;
+          width: 13px;
+          height: 13px;
+        }
+
+        .control-overlay-pin.role-light {
+          border-color: rgba(250, 204, 21, 0.8);
+        }
+
+        .control-overlay-pin.role-cover {
+          border-color: rgba(125, 211, 252, 0.8);
+        }
+
+        .control-overlay-pin.role-device {
+          border-color: rgba(196, 181, 253, 0.8);
+        }
+
+        .control-overlay-pin.role-sensor {
+          border-color: rgba(134, 239, 172, 0.8);
+        }
+
+        .control-overlay-pin.is-bound {
+          border-color: var(--dmp-good);
+          box-shadow: 0 0 0 1px rgba(29, 143, 95, 0.55), 0 2px 8px rgba(0, 0, 0, 0.28);
+        }
+
+        .binding-flash {
+          animation: binding-flash 1.2s ease-out;
+        }
+
+        @keyframes binding-flash {
+          0% { box-shadow: 0 0 0 3px rgba(3, 169, 244, 0.85); }
+          100% { box-shadow: 0 0 0 0 rgba(3, 169, 244, 0); }
         }
 
         .model-viewer.zone-drawing .model-marker-layer {
@@ -10838,6 +11751,223 @@ class HomeAssistant3DFloorplan extends HTMLElement {
           font: 12px/1.4 monospace;
           padding: 8px;
           resize: vertical;
+        }
+
+        /* Fullscreen user view */
+        .panel.viewing main {
+          position: relative;
+          padding: 0;
+        }
+
+        .panel.viewing .map-toolbar {
+          position: absolute;
+          top: 12px;
+          left: 12px;
+          right: 12px;
+          width: auto;
+          max-width: none;
+          margin: 0;
+        }
+
+        .panel.viewing .model-viewer {
+          height: calc(100dvh - var(--header-height, 56px) - 8px);
+          max-height: none;
+          border-radius: 0;
+        }
+
+        .panel.viewing .model-compass {
+          top: 78px;
+        }
+
+        /* Model bindings panel */
+        .bindings-panel {
+          display: block;
+          min-height: 0;
+          overflow: auto;
+          padding-right: 2px;
+        }
+
+        .bindings-summary {
+          display: grid;
+          gap: 2px;
+          padding: 8px 10px;
+          border: 1px solid var(--dmp-border);
+          border-radius: 8px;
+          background: var(--secondary-background-color, #f7f8fa);
+        }
+
+        .bindings-summary strong {
+          font-size: 13px;
+        }
+
+        .bindings-summary small,
+        .bindings-hint,
+        .binding-group-title small,
+        .binding-row-title small {
+          color: var(--dmp-muted);
+          font-size: 11px;
+        }
+
+        .bindings-hint {
+          padding-top: 6px;
+          line-height: 1.35;
+        }
+
+        .bindings-list {
+          display: grid;
+          gap: 8px;
+          padding: 8px 0;
+        }
+
+        .bindings-empty {
+          padding: 14px 10px;
+          border: 1px dashed var(--dmp-border);
+          border-radius: 8px;
+          color: var(--dmp-muted);
+          font-size: 12px;
+          text-align: center;
+        }
+
+        .binding-group {
+          display: grid;
+          gap: 6px;
+          padding: 8px;
+          border: 1px solid var(--dmp-border);
+          border-radius: 8px;
+          background: var(--secondary-background-color, #f7f8fa);
+        }
+
+        .binding-group-head {
+          display: grid;
+          gap: 6px;
+          padding-bottom: 6px;
+          border-bottom: 1px solid var(--dmp-border);
+        }
+
+        .binding-group-title {
+          display: grid;
+          gap: 2px;
+        }
+
+        .binding-group-title strong {
+          font-size: 13px;
+        }
+
+        .binding-room-area {
+          display: grid;
+          grid-template-columns: auto minmax(0, 1fr);
+          align-items: center;
+          gap: 8px;
+          font-size: 11px;
+          font-weight: 700;
+          color: var(--dmp-muted);
+        }
+
+        .binding-room-area select,
+        .binding-row select {
+          width: 100%;
+          min-width: 0;
+          border: 1px solid var(--dmp-border);
+          border-radius: 6px;
+          background: var(--card-background-color, #fff);
+          color: var(--primary-text-color);
+          font: inherit;
+          font-size: 12px;
+          padding: 6px 7px;
+        }
+
+        .binding-row {
+          display: grid;
+          gap: 5px;
+          padding: 6px 7px;
+          border: 1px solid transparent;
+          border-radius: 7px;
+          background: var(--card-background-color, #fff);
+        }
+
+        .binding-row.is-bound {
+          border-color: rgba(29, 143, 95, 0.35);
+        }
+
+        .binding-row.is-warning {
+          border-color: rgba(212, 54, 54, 0.4);
+        }
+
+        .binding-row-head {
+          display: grid;
+          grid-template-columns: auto minmax(0, 1fr) auto;
+          align-items: center;
+          gap: 7px;
+        }
+
+        .binding-role-icon {
+          display: grid;
+          place-items: center;
+          color: var(--primary-color, #03a9f4);
+        }
+
+        .binding-row-title {
+          display: grid;
+          min-width: 0;
+          gap: 1px;
+        }
+
+        .binding-row-title strong {
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          font-size: 12px;
+        }
+
+        .binding-status {
+          color: var(--dmp-muted);
+          font-size: 10px;
+          font-weight: 700;
+          white-space: nowrap;
+        }
+
+        .binding-row.is-bound .binding-status {
+          color: var(--dmp-good);
+        }
+
+        .binding-row.is-warning .binding-status {
+          color: var(--dmp-bad);
+        }
+
+        .binding-none {
+          color: var(--dmp-muted);
+          font-size: 11px;
+          padding: 2px 0;
+        }
+
+        .binding-stale {
+          border-style: dashed;
+        }
+
+        .binding-stale-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+          font-size: 11px;
+          overflow-wrap: anywhere;
+        }
+
+        .binding-stale-row button {
+          flex: 0 0 auto;
+          border: 1px solid var(--error-color, #db4437);
+          border-radius: 6px;
+          background: transparent;
+          color: var(--error-color, #db4437);
+          font: inherit;
+          font-size: 11px;
+          font-weight: 700;
+          padding: 4px 7px;
+          cursor: pointer;
+        }
+
+        .binding-stale-row code {
+          font-size: 11px;
         }
 
         @media (max-width: 900px) {
